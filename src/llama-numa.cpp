@@ -20,6 +20,7 @@
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <functional>
@@ -532,10 +533,61 @@ static size_t llama_numa_huge_dn(const char * base, size_t o, size_t huge) {
     return end > b ? (size_t) (end - b) : 0;   // no whole huge page before o: 0, never below base
 }
 
+// --numa shard, full copies: every shard node gets a full copy of each host weight buffer, and the compute side
+// splits each weight's rows between the nodes, so each node reads only its own rows, from its own memory. Used
+// on more than two nodes, and on two with LLAMA_NUMA_SHARD_FULL_COPIES set.
+static bool llama_numa_replicate_model_weights(const llama_model & model, bool before_load) {
+    if (before_load) return true;
+    const int n = ggml_numa_node_count();
+    std::string ids;
+    for (int k = 0; k < n; ++k) ids += (k ? "," : "") + std::to_string(ggml_numa_node_id(k));
+    const int64_t t0 = ggml_time_us();
+    size_t total = 0;
+    int n_copied = 0;
+    for (auto buf : model.bufs) {
+        if (!buf || !ggml_backend_buffer_is_host(buf)) continue;
+        if (model.output_mtp_ptr && buf == model.output_mtp_ptr->buffer) continue;
+        char * base = (char *) ggml_backend_buffer_get_base(buf);
+        const size_t size = ggml_backend_buffer_get_size(buf);
+        if (!base || !size) continue;
+        llama_numa_move_report moves;
+        llama_numa_bind_parallel(base, size, 0, moves);
+        llama_numa_report_moves(__func__, "a weight buffer", moves);
+        llama_model::numa_copy_buffer mb;
+        mb.buf  = buf;
+        mb.size = size;
+        mb.node_base.resize(n, nullptr);
+        mb.node_base[0] = base;
+        for (int k = 1; k < n; ++k) {
+            mb.node_base[k] = llama_numa_copy_to_node(base, size, k);
+            if (!mb.node_base[k]) {
+                LLAMA_LOG_ERROR("%s: NUMA shard: no copy of a %.2f GiB weight buffer on node %d\n", __func__,
+                        size/1073741824.0, ggml_numa_node_id(k));
+                for (int j = 1; j < k; ++j) ggml_numa_free(mb.node_base[j], size);
+                return false;
+            }
+        }
+        for (struct ggml_context * ctx : model.ctxs) {
+            for (struct ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+                if (!t->data || t->view_src || t->buffer != buf) continue;
+                const size_t off = (size_t) ((const char *) t->data - base);
+                void * node_data[GGML_NUMA_MAX_NODES] = { nullptr };
+                for (int k = 0; k < n; ++k) node_data[k] = (char *) mb.node_base[k] + off;
+                ggml_numa_tensor_set_copies(t, node_data);
+                ++n_copied;
+            }
+        }
+        total += size;
+        model.numa_copy_bufs.push_back(std::move(mb));
+    }
+    LLAMA_LOG_INFO("%s: NUMA shard: full copies on %d nodes (system nodes %s): %.2f GiB of weights per node, "
+            "%d tensors, %.1f s\n", __func__, n, ids.c_str(), total/1073741824.0, n_copied, (ggml_time_us() - t0)/1e6);
+    return true;
+}
+
 static bool llama_numa_shard_model_weights(const llama_model & model, bool before_load = false) {
-    if (ggml_numa_node_count() != 2) {
-        LLAMA_LOG_ERROR("%s: --numa shard supports exactly 2 NUMA nodes\n", __func__);
-        return false;
+    if (ggml_numa_node_count() != 2 || getenv("LLAMA_NUMA_SHARD_FULL_COPIES")) {
+        return llama_numa_replicate_model_weights(model, before_load);
     }
     if (ggml_numa_node_id(0) != 0 || ggml_numa_node_id(1) != 1) {
         LLAMA_LOG_INFO("%s: NUMA shard: shard nodes 0 and 1 are system nodes %d and %d\n", __func__,

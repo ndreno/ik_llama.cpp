@@ -169,6 +169,14 @@ int64_t ggml_numa_owner_boundary(int64_t rows) {
     return (rows / 2) / 16 * 16;
 }
 
+// Rows [*r0, *r1) of `rows` that shard node `node` owns among the shard nodes: boundary k at
+// (k*rows/n) rounded down to a multiple of 16. With two nodes the boundary is ggml_numa_owner_boundary.
+void ggml_numa_owner_split(int64_t rows, int node, int64_t * r0, int64_t * r1) {
+    const int n = ggml_numa_node_count();
+    *r0 = node == 0 ? 0 : (node * rows / n) / 16 * 16;
+    *r1 = node == n - 1 ? rows : ((node + 1) * rows / n) / 16 * 16;
+}
+
 // large 2D weight with per-node copies
 static bool ggml_numa_owner_eligible(const struct ggml_tensor * w) {
     return ggml_n_dims(w) == 2 && w->ne[1] >= 768 && ggml_nbytes(w) >= (1u << 20) &&
@@ -188,9 +196,7 @@ bool ggml_numa_owner_range(const struct ggml_tensor * w, int ith, int nth,
         if (ggml_numa_node_for_thread(t, nth) == node) { if (t0 < 0) t0 = t; t1 = t + 1; }
     }
     if (t0 < 0 || t1 - t0 == nth) return false;   // the whole team is on one node
-    const int64_t B = ggml_numa_owner_boundary(w->ne[1]);
-    *row0  = node == 0 ? 0 : B;
-    *row1  = node == 0 ? B : w->ne[1];
+    ggml_numa_owner_split(w->ne[1], node, row0, row1);
     *ith_n = ith - t0;
     *nth_n = t1 - t0;
     return true;
@@ -201,19 +207,22 @@ bool ggml_numa_owner_range(const struct ggml_tensor * w, int ith, int nth,
 // counter. Returns false when the split does not apply; else the thread's node, its index and the thread
 // count in its node, and the thread count of each node.
 bool ggml_numa_owner_experts(const struct ggml_tensor * w, int64_t rows, int ith, int nth,
-                                    int * node, int * ith_n, int * nth_n, int nth_node[2]) {
+                                    int * node, int * ith_n, int * nth_n, int nth_node[GGML_NUMA_MAX_NODES]) {
     if (nth < 2 || !ggml_numa_shard_active()) return false;
     if (rows < 64 || rows % 32 != 0 || ggml_numa_tensor_data(w, 0) == ggml_numa_tensor_data(w, 1)) return false;
-    nth_node[0] = nth_node[1] = 0;
+    const int n = ggml_numa_node_count();
+    for (int k = 0; k < n; ++k) nth_node[k] = 0;
     int t0 = -1;
     const int my = ggml_numa_node_for_thread(ith, nth);
     for (int t = 0; t < nth; ++t) {
         const int k = ggml_numa_node_for_thread(t, nth);
-        if (k < 0 || k > 1) return false;
+        if (k < 0 || k >= n) return false;
         nth_node[k]++;
         if (k == my && t0 < 0) t0 = t;
     }
-    if (!nth_node[0] || !nth_node[1]) return false;
+    for (int k = 0; k < n; ++k) {
+        if (!nth_node[k]) return false;
+    }
     *node = my; *ith_n = ith - t0; *nth_n = nth_node[my];
     return true;
 }

@@ -5437,7 +5437,7 @@ int ggml_numa_node_count(void) {
 }
 
 bool ggml_numa_shard_active(void) {
-    return g_state.numa.numa_strategy == GGML_NUMA_STRATEGY_SHARD && g_state.numa.n_shard_nodes == 2;
+    return g_state.numa.numa_strategy == GGML_NUMA_STRATEGY_SHARD && g_state.numa.n_shard_nodes >= 2;
 }
 
 int ggml_numa_node_id(int node) {
@@ -20041,7 +20041,7 @@ static void ggml_compute_forward_mul_mat_id(
     }
 
     // node-owned expert rows (see ggml_numa_owner_experts): this node's rows and its own chunk counter
-    int own_node = 0, own_ith = ith, own_nth = nth, own_nthn[2] = { 0, 0 };
+    int own_node = 0, own_ith = ith, own_nth = nth, own_nthn[GGML_NUMA_MAX_NODES] = { 0 };
     const bool own_x = ggml_numa_owner_experts(src0, ne01, ith, nth, &own_node, &own_ith, &own_nth, own_nthn);
 #if GGML_USE_IQK_MULMAT && defined(GGML_EXPERT_CHUNKING)
     const bool own_path = own_x && ne13 == 1 && dst->type == GGML_TYPE_F32;
@@ -20053,8 +20053,9 @@ static void ggml_compute_forward_mul_mat_id(
     if (ith == 0) {
         atomic_store(&params->shared->current_chunk, nth);
         if (own_x) {
-            atomic_store(ggml_numa_chunk_counter(params->shared, 0), own_nthn[0]);
-            atomic_store(ggml_numa_chunk_counter(params->shared, 1), own_nthn[1]);
+            for (int k = 0; k < ggml_numa_node_count(); ++k) {
+                atomic_store(ggml_numa_chunk_counter(params->shared, k), own_nthn[k]);
+            }
         }
     }
 
@@ -20406,7 +20407,7 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
 
     const int64_t nr0_base = src0_2 ? ne01 : ne01/2;
     // node-owned expert rows: boundary on the rows of one half (gate and up), see ggml_numa_owner_experts
-    int own_node = 0, own_ith = ith, own_nth = nth, own_nthn[2] = { 0, 0 };
+    int own_node = 0, own_ith = ith, own_nth = nth, own_nthn[GGML_NUMA_MAX_NODES] = { 0 };
     const bool own_x = ggml_numa_owner_experts(src0_1, nr0_base, ith, nth, &own_node, &own_ith, &own_nth, own_nthn);
     ggml_numa_shard_require(src0_1, nr0_base, own_x, "moe_fused_up_gate");
     ggml_numa_shard_require(src0_2, nr0_base, own_x, "moe_fused_up_gate");
@@ -20414,8 +20415,9 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
     if (ith == 0) {
         atomic_store(&params->shared->current_chunk, nth);
         if (own_x) {
-            atomic_store(ggml_numa_chunk_counter(params->shared, 0), own_nthn[0]);
-            atomic_store(ggml_numa_chunk_counter(params->shared, 1), own_nthn[1]);
+            for (int k = 0; k < ggml_numa_node_count(); ++k) {
+                atomic_store(ggml_numa_chunk_counter(params->shared, k), own_nthn[k]);
+            }
         }
     }
 
